@@ -120,6 +120,22 @@ retained MQTT data for this feature only, remove the discovery/state/availabilit
 topics for the entities above plus `sleep_event` (non-retained). Preserve the
 pre-existing sleep and stream topics.
 
+## Recording and recovery
+
+Keep Frigate pointed at the same RTMP URL for each camera. After three seconds
+without video, the bridge waits for a keyframe from either the local camera or
+the cloud relay. A connected socket or audio alone cannot clear a video stall.
+If both paths go quiet, recording can still have a gap.
+
+The bridge retries the local stream independently for each camera, even during
+cloud playback. Requests are at least 30 seconds apart. Failed requests back
+off to a maximum of five minutes. Local video takes priority again on the
+first local keyframe. No Frigate configuration change is required.
+
+Look for `Video stalled` followed by `Video flowing` for the same camera.
+Source 1 means local and source 21 means cloud. Check that Frigate is writing
+new recording segments as well.
+
 ## Notes
 
 - The camera has one local RTMP slot. If the Nanit app is streaming locally at

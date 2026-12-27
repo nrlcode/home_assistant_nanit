@@ -14,10 +14,18 @@ type StallCallback func(sourceID int)
 
 // StallConfig configures stall detection behavior
 type StallConfig struct {
-	// Threshold is how long without packets before triggering stall callback
+	// Threshold is how long without video before triggering stall callback
 	Threshold time.Duration
 	// Callback is called when stall is detected (only once per stall)
 	Callback StallCallback
+
+	// When configured, arm the fallback even if it is still reconnecting.
+	// The preferred source can always reclaim the stream on a keyframe.
+	PreferredSourceID int
+	FallbackSourceID  int
+	// OnHealth reports stalls and the first video after startup, a stall or a switch.
+	// It runs in frame order and must not call back into the broadcaster.
+	OnHealth func(sourceID int, flowing bool)
 }
 
 // PersistentBroadcaster is a broadcaster that persists across source switches.
@@ -34,31 +42,34 @@ type StallConfig struct {
 type PersistentBroadcaster struct {
 	babyUID string
 
-	mu          sync.RWMutex
-	subscribers map[*Subscription]struct{}
-	headerPkts  []av.Packet
-	closed      bool
+	mu           sync.RWMutex
+	subscribers  map[*Subscription]struct{}
+	headers      map[int][]av.Packet
+	headerSource int
+	closed       bool
 
 	// Timestamp remapping state
-	tsMu            sync.Mutex
-	lastSourceID    int
-	lastTimestamp   time.Duration
-	timestampOffset time.Duration
-	initialized     bool
+	// mu also serializes source selection, timestamps and subscriber delivery.
+	lastSourceID       int
+	lastTimestamp      time.Duration
+	lastVideoTimestamp time.Duration
+	frameInterval      time.Duration
+	timestampOffset    time.Duration
+	initialized        bool
 
 	// Active source filtering (for hot standby)
 	activeSourceID  int  // Only forward packets from this source (0 = accept all)
 	activeSourceSet bool // Whether active source filtering is enabled
 
 	// Keyframe-aligned switching
-	pendingSourceID       int  // Source we want to switch to (waiting for keyframe)
-	pendingSourceSwitch   bool // Whether we're waiting for a keyframe from pendingSourceID
-	keyframeReceived      bool // Whether we've received a keyframe from current active source
-	pendingHeadersCleared bool // Whether we've cleared headers for the pending source switch
+	pendingSourceID     int  // Source we want to switch to (waiting for keyframe)
+	pendingSourceSwitch bool // Whether we're waiting for a keyframe from pendingSourceID
+	keyframeReceived    bool // Whether we've received a keyframe from current active source
 
 	// Diagnostic tracking
-	lastPacketWallTime time.Time
-	droppedPackets     int64
+	lastVideo      time.Time
+	watchingSince  time.Time
+	droppedPackets int64
 
 	// Stall detection
 	stallMu        sync.Mutex // Serializes stall checker start/stop operations
@@ -72,8 +83,6 @@ type PersistentBroadcaster struct {
 type Subscription struct {
 	pktChan     chan av.Packet
 	broadcaster *PersistentBroadcaster
-	closed      bool
-	closeMu     sync.Mutex
 }
 
 // NewPersistentBroadcaster creates a new persistent broadcaster for the given baby
@@ -81,7 +90,7 @@ func NewPersistentBroadcaster(babyUID string) *PersistentBroadcaster {
 	return &PersistentBroadcaster{
 		babyUID:     babyUID,
 		subscribers: make(map[*Subscription]struct{}),
-		headerPkts:  make([]av.Packet, 0),
+		headers:     make(map[int][]av.Packet),
 	}
 }
 
@@ -94,8 +103,8 @@ func (pb *PersistentBroadcaster) BabyUID() string {
 // Only packets from this source will be broadcast. Call with sourceID=0 to disable filtering.
 // This switches immediately without waiting for a keyframe (use RequestSourceSwitch for graceful switching).
 func (pb *PersistentBroadcaster) SetActiveSource(sourceID int) {
-	pb.tsMu.Lock()
-	defer pb.tsMu.Unlock()
+	pb.mu.Lock()
+	defer pb.mu.Unlock()
 
 	if sourceID == 0 {
 		pb.activeSourceSet = false
@@ -103,6 +112,7 @@ func (pb *PersistentBroadcaster) SetActiveSource(sourceID int) {
 		log.Debug().Str("baby_uid", pb.babyUID).Msg("Active source filtering disabled")
 	} else {
 		pb.activeSourceID = sourceID
+		pb.headerSource = sourceID
 		pb.activeSourceSet = true
 		pb.keyframeReceived = false // Reset - need keyframe from new source
 		pb.pendingSourceSwitch = false
@@ -115,8 +125,8 @@ func (pb *PersistentBroadcaster) SetActiveSource(sourceID int) {
 // starting point and prevents video artifacts.
 // Returns immediately - the actual switch happens when keyframe is received.
 func (pb *PersistentBroadcaster) RequestSourceSwitch(sourceID int) {
-	pb.tsMu.Lock()
-	defer pb.tsMu.Unlock()
+	pb.mu.Lock()
+	defer pb.mu.Unlock()
 
 	if sourceID == 0 {
 		pb.activeSourceSet = false
@@ -127,13 +137,14 @@ func (pb *PersistentBroadcaster) RequestSourceSwitch(sourceID int) {
 
 	// If already on this source, nothing to do
 	if pb.activeSourceSet && pb.activeSourceID == sourceID {
-		log.Debug().Str("baby_uid", pb.babyUID).Int("source_id", sourceID).Msg("Already on requested source")
+		pb.pendingSourceSwitch = false
 		return
 	}
 
 	// If no active source yet, set immediately (first source)
 	if !pb.activeSourceSet {
 		pb.activeSourceID = sourceID
+		pb.headerSource = sourceID
 		pb.activeSourceSet = true
 		pb.keyframeReceived = false
 		log.Info().Str("baby_uid", pb.babyUID).Int("source_id", sourceID).Msg("Initial active source set")
@@ -143,7 +154,7 @@ func (pb *PersistentBroadcaster) RequestSourceSwitch(sourceID int) {
 	// Request switch - will complete when keyframe received from new source
 	pb.pendingSourceID = sourceID
 	pb.pendingSourceSwitch = true
-	pb.pendingHeadersCleared = false // Reset for new pending switch
+
 	log.Info().
 		Str("baby_uid", pb.babyUID).
 		Int("current_source", pb.activeSourceID).
@@ -165,10 +176,16 @@ func (pb *PersistentBroadcaster) SetStallConfig(config *StallConfig) {
 		pb.stallCheckWg.Wait()
 	}
 
-	pb.tsMu.Lock()
+	pb.mu.Lock()
+	if pb.closed {
+		pb.mu.Unlock()
+		return
+	}
 	pb.stallConfig = config
+	pb.watchingSince = time.Now()
+	pb.lastVideo = time.Time{}
 	pb.stallDetected = false
-	pb.tsMu.Unlock()
+	pb.mu.Unlock()
 
 	// Start stall checker if configured
 	if config != nil && config.Callback != nil && config.Threshold > 0 {
@@ -197,38 +214,43 @@ func (pb *PersistentBroadcaster) stallCheckerLoop(stopChan <-chan struct{}) {
 	}
 }
 
-// checkForStall checks if we've stalled and calls callback if needed
+// Start the clock even for a publisher which never sends its first keyframe.
 func (pb *PersistentBroadcaster) checkForStall() {
-	pb.tsMu.Lock()
-	defer pb.tsMu.Unlock()
-
-	if pb.stallConfig == nil || pb.stallConfig.Callback == nil {
+	pb.mu.Lock()
+	cfg := pb.stallConfig
+	since := pb.lastVideo
+	if since.IsZero() {
+		since = pb.watchingSince
+	}
+	if cfg == nil || cfg.Callback == nil || pb.stallDetected || time.Since(since) < cfg.Threshold {
+		pb.mu.Unlock()
 		return
 	}
-
-	// Need to have received at least one packet
-	if pb.lastPacketWallTime.IsZero() {
-		return
+	pb.stallDetected = true
+	pb.keyframeReceived = false
+	source := pb.activeSourceID
+	if !pb.activeSourceSet {
+		source = pb.lastSourceID
 	}
-
-	gap := time.Since(pb.lastPacketWallTime)
-
-	if gap >= pb.stallConfig.Threshold {
-		// Stall detected!
-		if !pb.stallDetected {
-			pb.stallDetected = true
-			sourceID := pb.lastSourceID
-
-			log.Warn().
-				Str("baby_uid", pb.babyUID).
-				Dur("gap", gap).
-				Int("source_id", sourceID).
-				Msg("Stream stall detected, triggering callback")
-
-			// Call callback outside of lock
-			go pb.stallConfig.Callback(sourceID)
-		}
+	if source == cfg.PreferredSourceID && cfg.FallbackSourceID != 0 {
+		pb.pendingSourceID = cfg.FallbackSourceID
+		pb.pendingSourceSwitch = true
 	}
+	if cfg.OnHealth != nil {
+		cfg.OnHealth(source, false)
+	}
+	pb.mu.Unlock()
+
+	log.Warn().Str("baby_uid", pb.babyUID).Int("source_id", source).Dur("gap", time.Since(since)).Msg("Video stalled")
+	cfg.Callback(source)
+}
+
+// HasRecentVideo reports actual output, independent of open RTMP sockets.
+func (pb *PersistentBroadcaster) HasRecentVideo(source int, within time.Duration) bool {
+	pb.mu.RLock()
+	defer pb.mu.RUnlock()
+	return !pb.closed && !pb.stallDetected && pb.activeSourceID == source &&
+		!pb.lastVideo.IsZero() && time.Since(pb.lastVideo) < within
 }
 
 // Subscribe creates a new subscription to receive packets
@@ -248,7 +270,7 @@ func (pb *PersistentBroadcaster) Subscribe() *Subscription {
 	pb.subscribers[sub] = struct{}{}
 
 	// Send stored header packets to new subscriber
-	for _, hdr := range pb.headerPkts {
+	for _, hdr := range pb.headers[pb.headerSource] {
 		select {
 		case sub.pktChan <- hdr:
 		default:
@@ -266,217 +288,110 @@ func (s *Subscription) Packets() <-chan av.Packet {
 
 // Unsubscribe removes this subscription from the broadcaster
 func (s *Subscription) Unsubscribe() {
-	s.closeMu.Lock()
-	if s.closed {
-		s.closeMu.Unlock()
-		return
-	}
-	s.closed = true
-	close(s.pktChan) // Close inside lock to prevent double close race
-	s.closeMu.Unlock()
-
-	s.broadcaster.removeSubscriber(s)
-}
-
-func (pb *PersistentBroadcaster) removeSubscriber(sub *Subscription) {
+	pb := s.broadcaster
 	pb.mu.Lock()
 	defer pb.mu.Unlock()
-	delete(pb.subscribers, sub)
+	if _, ok := pb.subscribers[s]; ok {
+		delete(pb.subscribers, s)
+		close(s.pktChan)
+	}
 }
 
-// Broadcast sends a packet to all subscribers with timestamp remapping
+// Keep decoder configuration per source. Standby headers often arrive only
+// at connection time, minutes before the first switch. Bound reconnect churn.
+func (pb *PersistentBroadcaster) storeHeader(pkt av.Packet, source int) {
+	if !pb.activeSourceSet {
+		pb.headerSource = source
+	}
+	headers := pb.headers[source]
+	for i, h := range headers {
+		if h.Type == pkt.Type && pkt.Type != av.H264SPSPPSNALU {
+			headers[i] = pkt
+			return
+		}
+	}
+	if len(headers) >= 8 {
+		headers = headers[1:]
+	}
+	pb.headers[source] = append(headers, pkt)
+}
+
+// Broadcast keeps source selection, decoder headers and the frame that
+// follows them in one critical section. Subscriber sends never block.
 func (pb *PersistentBroadcaster) Broadcast(pkt av.Packet, sourceID int) {
-	// Handle header packets (type > 2)
-	if pkt.Type > 2 {
-		pb.handleHeaderPacket(pkt, sourceID)
+	pb.mu.Lock()
+	defer pb.mu.Unlock()
+	if pb.closed {
 		return
 	}
-
-	// Check source filtering and handle keyframe-aligned switching
-	pb.tsMu.Lock()
-
-	// Check for pending source switch - if this is a keyframe from the pending source, complete the switch
-	if pb.pendingSourceSwitch && sourceID == pb.pendingSourceID && pkt.IsKeyFrame {
-		log.Info().
-			Str("baby_uid", pb.babyUID).
-			Int("old_source", pb.activeSourceID).
-			Int("new_source", sourceID).
-			Msg("Keyframe received from pending source, completing switch")
-
+	if pkt.Type > av.OPUS {
+		pb.storeHeader(pkt, sourceID)
+		return
+	}
+	video := pkt.Type == av.H264
+	cfg := pb.stallConfig
+	preferred := cfg != nil && cfg.PreferredSourceID != 0 && sourceID == cfg.PreferredSourceID
+	switched := false
+	if pb.activeSourceSet && video && pkt.IsKeyFrame &&
+		(preferred || (pb.pendingSourceSwitch && pb.pendingSourceID == sourceID)) {
+		switched = sourceID != pb.activeSourceID
 		pb.activeSourceID = sourceID
+		pb.headerSource = sourceID
 		pb.pendingSourceSwitch = false
 		pb.pendingSourceID = 0
+	}
+	if pb.activeSourceSet && sourceID != pb.activeSourceID {
+		return
+	}
+	if video && pkt.IsKeyFrame {
 		pb.keyframeReceived = true
-		pb.pendingHeadersCleared = false // Reset for future switches
+	}
+	if pb.activeSourceSet && !pb.keyframeReceived {
+		return
+	}
 
-		// Headers from the new source were already collected via handleHeaderPacket
-		// Send them to all existing subscribers for decoder re-initialization
-		pb.mu.RLock()
-		headers := make([]av.Packet, len(pb.headerPkts))
-		copy(headers, pb.headerPkts)
-		pb.mu.RUnlock()
+	// A recovered primary wins over a still-pending cloud request. Audio
+	// alone cannot mask a stalled video track or cancel recovery.
+	resumed := video && (switched || pb.stallDetected || pb.lastVideo.IsZero())
+	if video {
+		if preferred {
+			pb.pendingSourceSwitch = false
+		}
+		pb.lastVideo = time.Now()
+		pb.stallDetected = false
+		if resumed && cfg != nil && cfg.OnHealth != nil {
+			cfg.OnHealth(sourceID, true)
+		}
+	}
 
-		pb.mu.RLock()
-		for sub := range pb.subscribers {
-			sub.closeMu.Lock()
-			if !sub.closed {
-				for _, hdr := range headers {
-					select {
-					case sub.pktChan <- hdr:
-					default:
-						// Buffer full, skip header (shouldn't happen)
-					}
+	pkt = pb.remapTimestamp(pkt, sourceID)
+	if video {
+		if step := pkt.Time - pb.lastVideoTimestamp; !resumed && step >= time.Millisecond && step <= time.Second {
+			pb.frameInterval = step
+		}
+		pb.lastVideoTimestamp = pkt.Time
+	}
+	for sub := range pb.subscribers {
+		if resumed && pb.activeSourceSet {
+			for _, header := range pb.headers[sourceID] {
+				header.Time = pkt.Time
+				select {
+				case sub.pktChan <- header:
+				default:
+					pb.droppedPackets++
 				}
 			}
-			sub.closeMu.Unlock()
 		}
-		pb.mu.RUnlock()
-	}
-
-	// Check if this source is active (for hot standby filtering)
-	if pb.activeSourceSet && sourceID != pb.activeSourceID {
-		// Not the active source - don't forward but don't update wall time either
-		// (stall detection should only track the active source)
-		pb.tsMu.Unlock()
-		return
-	}
-
-	// Track if we've received a keyframe from active source
-	if pkt.IsKeyFrame && !pb.keyframeReceived {
-		pb.keyframeReceived = true
-		log.Debug().
-			Str("baby_uid", pb.babyUID).
-			Int("source_id", sourceID).
-			Msg("First keyframe received from active source")
-	}
-
-	// Don't forward until we have a keyframe (prevents decoder errors)
-	// Only enforce this when source filtering is active (hot standby mode)
-	if pb.activeSourceSet && !pb.keyframeReceived {
-		pb.tsMu.Unlock()
-		return
-	}
-
-	// Diagnostic: check for long gaps (camera stalls)
-	now := time.Now()
-	if !pb.lastPacketWallTime.IsZero() {
-		gap := now.Sub(pb.lastPacketWallTime)
-		if gap > 2*time.Second {
-			log.Warn().
-				Str("baby_uid", pb.babyUID).
-				Dur("gap", gap).
-				Bool("is_keyframe", pkt.IsKeyFrame).
-				Msg("Long gap between packets detected (camera stall?)")
+		select {
+		case sub.pktChan <- pkt:
+		default:
+			pb.droppedPackets++
 		}
-	}
-	pb.lastPacketWallTime = now
-	// Reset stall detection - we're receiving packets again
-	if pb.stallDetected {
-		log.Info().
-			Str("baby_uid", pb.babyUID).
-			Int("source_id", sourceID).
-			Msg("Stream resumed after stall")
-		pb.stallDetected = false
-	}
-	pb.tsMu.Unlock()
-
-	// Remap timestamp for continuity
-	pkt = pb.remapTimestamp(pkt, sourceID)
-
-	// Distribute to all subscribers
-	pb.mu.RLock()
-	defer pb.mu.RUnlock()
-
-	droppedThisRound := 0
-	for sub := range pb.subscribers {
-		sub.closeMu.Lock()
-		if !sub.closed {
-			select {
-			case sub.pktChan <- pkt:
-			default:
-				// Buffer full, drop packet (live stream, can't wait)
-				droppedThisRound++
-			}
-		}
-		sub.closeMu.Unlock()
-	}
-
-	if droppedThisRound > 0 {
-		pb.tsMu.Lock()
-		pb.droppedPackets += int64(droppedThisRound)
-		total := pb.droppedPackets
-		pb.tsMu.Unlock()
-		log.Warn().
-			Str("baby_uid", pb.babyUID).
-			Int("dropped_now", droppedThisRound).
-			Int64("total_dropped", total).
-			Bool("is_keyframe", pkt.IsKeyFrame).
-			Msg("Packet(s) dropped due to full subscriber buffer")
 	}
 }
 
-func (pb *PersistentBroadcaster) handleHeaderPacket(pkt av.Packet, sourceID int) {
-	pb.tsMu.Lock()
-
-	// Accept headers from active source OR pending source (for keyframe-aligned switching)
-	acceptHeader := false
-	isPendingSource := false
-	if !pb.activeSourceSet {
-		acceptHeader = true // No filtering, accept all
-	} else if sourceID == pb.activeSourceID {
-		acceptHeader = true // From active source
-	} else if pb.pendingSourceSwitch && sourceID == pb.pendingSourceID {
-		acceptHeader = true    // From pending source (building up headers for switch)
-		isPendingSource = true // Mark this so we don't update lastSourceID yet
-	}
-
-	if !acceptHeader {
-		pb.tsMu.Unlock()
-		return
-	}
-
-	// Only clear headers when switching to pending source (new source's headers will replace old)
-	// Don't update lastSourceID for pending source - that happens when the switch completes
-	// (timestamp remapping needs lastSourceID to stay on the active source until switch)
-	if isPendingSource {
-		// Check if we need to clear (protected by tsMu)
-		needsClear := !pb.pendingHeadersCleared
-		if needsClear {
-			pb.pendingHeadersCleared = true
-		}
-
-		pb.mu.Lock()
-		if needsClear {
-			log.Debug().Str("baby_uid", pb.babyUID).Int("source_id", sourceID).Msg("Cleared headers for pending source")
-			pb.headerPkts = make([]av.Packet, 0)
-		}
-		pb.headerPkts = append(pb.headerPkts, pkt)
-		pb.mu.Unlock()
-		pb.tsMu.Unlock()
-		return
-	}
-
-	sourceChanged := pb.initialized && sourceID != pb.lastSourceID
-	if sourceChanged {
-		// Source changed - clear old headers
-		pb.mu.Lock()
-		pb.headerPkts = make([]av.Packet, 0)
-		pb.mu.Unlock()
-		log.Debug().Str("baby_uid", pb.babyUID).Int("source_id", sourceID).Msg("Cleared headers for source switch")
-	}
-	pb.lastSourceID = sourceID
-	pb.tsMu.Unlock()
-
-	// Store header packet
-	pb.mu.Lock()
-	pb.headerPkts = append(pb.headerPkts, pkt)
-	pb.mu.Unlock()
-}
-
+// Called with mu held. A reconnect can reset the timestamp of the same source.
 func (pb *PersistentBroadcaster) remapTimestamp(pkt av.Packet, sourceID int) av.Packet {
-	pb.tsMu.Lock()
-	defer pb.tsMu.Unlock()
-
 	if !pb.initialized {
 		// First packet ever
 		pb.initialized = true
@@ -486,13 +401,15 @@ func (pb *PersistentBroadcaster) remapTimestamp(pkt av.Packet, sourceID int) av.
 		return pkt
 	}
 
-	if sourceID != pb.lastSourceID {
-		// Source changed - calculate offset to maintain continuity
-		// New timestamp = old timestamp + offset
-		// We want: pkt.Time + newOffset = lastTimestamp + frameInterval
-		// So: newOffset = lastTimestamp + frameInterval - pkt.Time
-		frameInterval := 33 * time.Millisecond // ~30fps
-		pb.timestampOffset = pb.lastTimestamp + frameInterval - pkt.Time
+	if sourceID != pb.lastSourceID || pkt.Time+pb.timestampOffset < pb.lastTimestamp-time.Second {
+		// Keep one video frame of separation across independently clocked
+		// sources. Audio may have advanced the mux timestamp in between.
+		interval := pb.frameInterval
+		if interval == 0 {
+			interval = 33 * time.Millisecond
+		}
+		next := max(pb.lastVideoTimestamp+interval, pb.lastTimestamp+time.Millisecond)
+		pb.timestampOffset = next - pkt.Time
 		pb.lastSourceID = sourceID
 	}
 
@@ -518,7 +435,7 @@ func (pb *PersistentBroadcaster) Close() {
 		pb.stallCheckStop = nil
 		pb.stallCheckWg.Wait()
 	}
-	pb.stallMu.Unlock()
+	defer pb.stallMu.Unlock()
 
 	pb.mu.Lock()
 	defer pb.mu.Unlock()
@@ -529,12 +446,7 @@ func (pb *PersistentBroadcaster) Close() {
 	pb.closed = true
 
 	for sub := range pb.subscribers {
-		sub.closeMu.Lock()
-		if !sub.closed {
-			sub.closed = true
-			close(sub.pktChan)
-		}
-		sub.closeMu.Unlock()
+		close(sub.pktChan)
 	}
 	pb.subscribers = make(map[*Subscription]struct{})
 }
@@ -556,8 +468,8 @@ func (pb *PersistentBroadcaster) GetBroadcastFunc(sourceID int) func(pkt av.Pack
 
 // ActiveSourceID returns the current active source ID, or 0 if not set
 func (pb *PersistentBroadcaster) ActiveSourceID() int {
-	pb.tsMu.Lock()
-	defer pb.tsMu.Unlock()
+	pb.mu.RLock()
+	defer pb.mu.RUnlock()
 	if !pb.activeSourceSet {
 		return 0
 	}
@@ -566,7 +478,7 @@ func (pb *PersistentBroadcaster) ActiveSourceID() int {
 
 // IsPendingSwitch returns whether a source switch is pending (waiting for keyframe)
 func (pb *PersistentBroadcaster) IsPendingSwitch() bool {
-	pb.tsMu.Lock()
-	defer pb.tsMu.Unlock()
+	pb.mu.RLock()
+	defer pb.mu.RUnlock()
 	return pb.pendingSourceSwitch
 }

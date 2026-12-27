@@ -115,6 +115,10 @@ func (r *RTMPRelay) getToken(refresh bool) (string, error) {
 // Start begins pulling from remote and relaying to local
 func (r *RTMPRelay) Start(ctx context.Context) error {
 	r.mu.Lock()
+	if err := ctx.Err(); err != nil {
+		r.mu.Unlock()
+		return err
+	}
 	if r.running {
 		r.mu.Unlock()
 		return errors.New("remote relay already running")
@@ -274,6 +278,9 @@ func (r *RTMPRelay) relayLoop() {
 				authFailed = false
 			}
 
+			if r.ctx.Err() != nil {
+				return
+			}
 			url := BuildRemoteStreamURL(r.config.BabyUID, token)
 			err = r.config.RTMPClient.Connect(url)
 			if err != nil {
@@ -308,6 +315,10 @@ func (r *RTMPRelay) relayLoop() {
 				continue
 			}
 
+			if r.ctx.Err() != nil {
+				r.config.RTMPClient.Close()
+				return
+			}
 			// Connection succeeded - start tracking stability
 			// Don't reset backoff yet - wait until we've received packets successfully
 			connectionStartTime = time.Now()

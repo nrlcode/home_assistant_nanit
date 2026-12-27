@@ -4,7 +4,6 @@ import (
 	"context"
 	"path/filepath"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/indiefan/home_assistant_nanit/pkg/baby"
@@ -30,10 +29,6 @@ type App struct {
 	// RTMP server reference for remote streaming support
 	rtmpServer *rtmpserver.RTMPServer
 
-	// Stream managers per baby (for failover support)
-	streamManagersMu sync.RWMutex
-	streamManagers   map[string]*stream.StreamManager
-
 	// Notification manager for event polling
 	notificationManager *notification.Manager
 }
@@ -56,7 +51,6 @@ func NewApp(opts Opts) (*App, error) {
 			RefreshToken: opts.NanitCredentials.RefreshToken,
 			SessionStore: sessionStore,
 		},
-		streamManagers: make(map[string]*stream.StreamManager),
 	}
 
 	if opts.MQTT != nil {
@@ -279,49 +273,23 @@ func (app *App) runWebsocket(babyUID string, conn *client.WebsocketConnection, c
 	// 	},
 	// })
 
-	var cleanup func()
-
-	// Streaming (local with remote failover)
-	if app.Opts.RTMP != nil {
-		// Create StreamManager for this baby
-		sm := app.createStreamManager(babyUID, conn)
-
-		// Convert GracefulContext to standard context
-		ctx, cancel := context.WithCancel(context.Background())
-		go func() {
-			<-childCtx.Done()
-			cancel()
-		}()
-
-		// Start the stream manager
-		startDone := make(chan struct{})
-		go func() {
-			defer close(startDone)
-			if err := sm.Start(ctx); err != nil {
-				// Error logged inside StreamManager
-			}
-		}()
-
-		cleanup = func() {
-			cancel()
-			<-startDone
-			sm.Stop()
-			app.removeStreamManager(babyUID)
-		}
+	// The hybrid pool owns both paths. A second failover state machine
+	// would mistake a standby disconnect for a failure of the local feed.
+	if app.Opts.RTMP == nil {
+		<-childCtx.Done()
+		return
 	}
-
+	pool := app.createStreamPool(babyUID, conn)
+	if err := pool.RequestLocalStream(context.Background()); err != nil {
+		childCtx.Fail(err)
+		return
+	}
 	<-childCtx.Done()
-	if cleanup != nil {
-		cleanup()
-	}
+	_ = pool.StopLocalStream(context.Background())
 }
 
-// createStreamManager creates a StreamManager for the given baby
-func (app *App) createStreamManager(babyUID string, conn *client.WebsocketConnection) *stream.StreamManager {
-	// Use HybridStreamPool - local as primary, remote as hot standby
-	// This provides true redundancy since local and remote use different network paths
-	// When local stalls (camera issues), it seamlessly switches to remote using keyframe-aligned switching
-	hybridPool := stream.NewHybridStreamPool(stream.HybridStreamPoolConfig{
+func (app *App) createStreamPool(babyUID string, conn *client.WebsocketConnection) *stream.HybridStreamPool {
+	return stream.NewHybridStreamPool(stream.HybridStreamPoolConfig{
 		BabyUID:        babyUID,
 		LocalURL:       app.getLocalStreamURL(babyUID), // e.g., rtmp://host/local/babyUID
 		AuthToken:      app.SessionStore.GetAuthToken(),
@@ -329,42 +297,10 @@ func (app *App) createStreamManager(babyUID string, conn *client.WebsocketConnec
 		Conn:           conn,
 		StateManager:   app.BabyStateManager,
 		RTMPServer:     app.rtmpServer,
-		StallThreshold: 3 * time.Second, // Switch to remote if no packets for 3s
+		PreferRemote:   app.Opts.RTMP.PreferRemote,
+		StallThreshold: 3 * time.Second, // Switch to remote if no video for 3s
 		OnAuthFailed:   app.onAuthFailed,
 	})
-
-	// Create a no-op remote relay since HybridStreamPool manages its own remote connection
-	// The StreamManager still expects a RemoteRelay but HybridStreamPool handles failover internally
-	noopRelay := stream.NewNoopRelay()
-
-	// Create the stream manager
-	sm := stream.NewStreamManager(stream.StreamManagerConfig{
-		BabyUID:       babyUID,
-		StateManager:  app.BabyStateManager,
-		LocalStreamer: hybridPool,
-		RemoteRelay:   noopRelay,
-		PreferRemote:  app.Opts.RTMP.PreferRemote,
-	})
-
-	// Store reference
-	app.streamManagersMu.Lock()
-	app.streamManagers[babyUID] = sm
-	app.streamManagersMu.Unlock()
-
-	return sm
-}
-
-// removeStreamManager removes the StreamManager for the given baby
-func (app *App) removeStreamManager(babyUID string) {
-	app.streamManagersMu.Lock()
-	delete(app.streamManagers, babyUID)
-	app.streamManagersMu.Unlock()
-}
-
-// getRemoteStreamURL builds the remote stream URL
-// WARNING: The returned URL contains auth token - never log it directly
-func (app *App) getRemoteStreamURL(babyUID string) string {
-	return stream.BuildRemoteStreamURL(babyUID, app.SessionStore.GetAuthToken())
 }
 
 func (app *App) getLocalStreamURL(babyUID string) string {
@@ -380,8 +316,8 @@ func (app *App) getLocalStreamURL(babyUID string) string {
 // This is called by the remote relay when it needs to reconnect
 func (app *App) createTokenProvider() stream.TokenProvider {
 	return func() (string, error) {
-		// Force re-authorization to get a fresh token
-		if err := app.RestClient.MaybeAuthorize(true); err != nil {
+		// Reuse the current shared session on transport EOF. Only renew when due.
+		if err := app.RestClient.MaybeAuthorize(false); err != nil {
 			log.Error().Err(err).Msg("Failed to refresh auth token for remote stream")
 			return "", err
 		}

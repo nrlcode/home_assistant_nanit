@@ -120,6 +120,10 @@ func (srv *RTMPServer) Run(addr string) error {
 	}
 
 	srv.mu.Lock()
+	if srv.closed {
+		srv.mu.Unlock()
+		return lis.Close()
+	}
 	srv.listener = lis
 	srv.mu.Unlock()
 
@@ -142,6 +146,11 @@ func (srv *RTMPServer) Run(addr string) error {
 			continue
 		}
 		srv.mu.Lock()
+		if srv.closed {
+			srv.mu.Unlock()
+			_ = nc.Close()
+			return nil
+		}
 		srv.conns[nc] = struct{}{}
 		srv.workers.Add(1)
 		srv.mu.Unlock()
@@ -215,12 +224,12 @@ func (srv *RTMPServer) RunWithAddr(addr string) {
 // GetOrCreateBroadcaster returns an existing broadcaster or creates one for remote streaming
 // Returns the broadcast function that can be used to send packets (with remote source ID)
 func (srv *RTMPServer) GetOrCreateBroadcaster(babyUID string) func(pkt av.Packet) {
-	pb := srv.getOrCreatePersistentBroadcaster(babyUID)
+	pb := srv.GetOrCreatePersistentBroadcaster(babyUID)
 	return pb.GetBroadcastFunc(SourceIDRemote)
 }
 
-// getOrCreatePersistentBroadcaster gets or creates a PersistentBroadcaster for the baby
-func (srv *RTMPServer) getOrCreatePersistentBroadcaster(babyUID string) *PersistentBroadcaster {
+// GetOrCreatePersistentBroadcaster gets or creates a PersistentBroadcaster for the baby
+func (srv *RTMPServer) GetOrCreatePersistentBroadcaster(babyUID string) *PersistentBroadcaster {
 	srv.handler.broadcastersMu.Lock()
 	defer srv.handler.broadcastersMu.Unlock()
 
@@ -369,12 +378,12 @@ func newRtmpHandler(babyStateManager *baby.StateManager) *rtmpHandler {
 var rtmpURLRX = regexp.MustCompile(`^/(local|live)/([a-z0-9-]+)(_[0-9]+)?$`)
 
 func (s *rtmpHandler) handleConnection(c *rtmp.Conn, nc net.Conn) {
+	defer nc.Close()
 	sublog := log.With().Stringer("client_addr", nc.RemoteAddr()).Logger()
 
 	submatch := rtmpURLRX.FindStringSubmatch(c.URL.Path)
 	if len(submatch) < 3 {
-		sublog.Warn().Str("path", c.URL.Path).Msg("Invalid RTMP stream requested")
-		nc.Close()
+		sublog.Warn().Msg("Invalid RTMP stream requested")
 		return
 	}
 
@@ -405,6 +414,10 @@ func (s *rtmpHandler) handleConnection(c *rtmp.Conn, nc net.Conn) {
 		}
 		s.publisherWaitMu.Unlock()
 
+		// Retire half-open publishers so a camera can replace a dead connection.
+		// Audio and metadata alone must not keep a dead video feed registered.
+		const videoTimeout = 15 * time.Second
+		_ = nc.SetReadDeadline(time.Now().Add(videoTimeout))
 		for {
 			pkt, err := c.ReadPacket()
 			if err != nil {
@@ -417,13 +430,13 @@ func (s *rtmpHandler) handleConnection(c *rtmp.Conn, nc net.Conn) {
 				} else {
 					// No other publisher - this is an actual stream drop
 					sublog.Warn().Err(err).Msg("Local publisher stream closed (no replacement)")
-					s.babyStateManager.Update(babyUID, *baby.NewState().SetStreamState(baby.StreamState_Unhealthy))
 				}
 				return
 			}
 
-			// Measured health: only observed media marks the stream alive.
-			s.babyStateManager.Update(babyUID, *baby.NewState().SetStreamState(baby.StreamState_Alive))
+			if pkt.Type == av.H264 {
+				_ = nc.SetReadDeadline(time.Now().Add(videoTimeout))
+			}
 			broadcastFunc(pkt)
 		}
 
@@ -433,25 +446,27 @@ func (s *rtmpHandler) handleConnection(c *rtmp.Conn, nc net.Conn) {
 
 		if subscription == nil {
 			sublog.Warn().Msg("No broadcaster registered yet, closing subscriber stream")
-			nc.Close()
 			return
 		}
 
+		defer subscription.Unsubscribe()
 		closeC := c.CloseNotify()
 		for {
 			select {
 			case pkt, open := <-subscription.Packets():
 				if !open {
 					sublog.Debug().Msg("Subscription closed")
-					nc.Close()
 					return
 				}
 
-				c.WritePacket(pkt)
+				_ = nc.SetWriteDeadline(time.Now().Add(15 * time.Second))
+				if err := c.WritePacket(pkt); err != nil {
+					sublog.Debug().Err(err).Msg("Viewer write failed")
+					return
+				}
 
 			case <-closeC:
 				sublog.Debug().Msg("Stream subscriber disconnected")
-				subscription.Unsubscribe()
 				return
 			}
 		}

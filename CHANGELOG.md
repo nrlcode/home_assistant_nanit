@@ -1,12 +1,26 @@
 # Changelog
 
-## Unreleased
+## 1.1.4
 
-- 1.1.3 remediation: restore empty `{}` last-event compatibility, complete the
+- Retry each camera independently when video stops, even if the cloud
+  relay is reconnecting. Return to local video on the next local keyframe.
+- Keep the Frigate connection open during source changes and preserve
+  decoder settings and frame timing for low frame rate cameras.
+- Close stalled video connections, release timed-out camera requests and
+  share session renewal across concurrent requests.
+
+Existing RTMP URLs, MQTT settings and saved sessions remain compatible.
+Updating restarts the bridge and briefly interrupts recording.
+
+## 1.1.3
+
+- Restore empty `{}` last-event compatibility, complete the
   historical sensor documentation, and make the Home Assistant history-date
   select usable with discovery options and retained selected-date state.
   Historical storage keeps the approved intentional 64 MiB aggregate cap so
   the supported 30-day history is not evicted prematurely.
+
+## 1.1.2
 
 - Fix sleep event decoding: Nanit encodes `updated_at`/`time` as numbers or
   quoted strings across events. The parser now accepts numeric strings and

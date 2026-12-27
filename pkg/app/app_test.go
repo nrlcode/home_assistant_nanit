@@ -152,3 +152,24 @@ func itoa(n int64) string {
 	}
 	return string(b[pos:])
 }
+
+func TestRelayReconnectUsesCurrentSession(t *testing.T) {
+	a, err := NewApp(Opts{SessionFile: filepath.Join(t.TempDir(), "session.json")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	prev := http.DefaultTransport
+	defer func() { http.DefaultTransport = prev }()
+	http.DefaultTransport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		t.Error("a transport disconnect must not rotate a healthy shared session")
+		return nil, io.EOF
+	})
+	provider := a.createTokenProvider()
+	for _, token := range []string{"first", "next"} {
+		a.SessionStore.UpdateAuth(token, "refresh")
+		got, err := provider()
+		if err != nil || got != token {
+			t.Fatal("relay failed to pick up the latest shared session")
+		}
+	}
+}

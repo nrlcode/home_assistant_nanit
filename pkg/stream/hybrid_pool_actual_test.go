@@ -54,7 +54,7 @@ func (f *packetRTMPClient) ReadPacket() (av.Packet, error) {
 	if !f.sent {
 		f.sent = true
 		f.mu.Unlock()
-		return av.Packet{Time: time.Duration(1000), Data: []byte{0x01}, IsKeyFrame: true}, nil
+		return av.Packet{Type: av.H264, Time: time.Duration(1000), Data: []byte{0x01}, IsKeyFrame: true}, nil
 	}
 	f.mu.Unlock()
 	<-f.closedCh
@@ -113,20 +113,22 @@ func TestHybridPoolActualContinuity(t *testing.T) {
 	})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	pool.mu.Lock()
-	pool.ctx, pool.cancel = context.WithCancel(ctx)
-	pool.started = true
-	pool.mu.Unlock()
-	srv.GetOrCreateBroadcaster("baby1")
-
-	pool.startRemoteRelay()
+	pool.stallThreshold = 50 * time.Millisecond
+	if err := pool.RequestLocalStream(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer pool.StopLocalStream(context.Background())
 	waitRemoteActive(t, pool, true)
-
-	// Local stall with remote available switches to remote.
-	pool.mu.Lock()
-	pool.activeSource = HybridSourceLocal
-	pool.mu.Unlock()
-	pool.onStallDetected(HybridSourceLocal)
+	b := srv.GetBroadcaster("baby1")
+	b.Broadcast(av.Packet{Type: av.H264, IsKeyFrame: true}, HybridSourceLocal)
+	deadline := time.Now().Add(2500 * time.Millisecond)
+	for !b.IsPendingSwitch() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !b.IsPendingSwitch() {
+		t.Fatal("no standby switch on local stall")
+	}
+	b.Broadcast(av.Packet{Type: av.H264, IsKeyFrame: true}, HybridSourceRemote)
 	if got := pool.GetActiveSource(); got != HybridSourceRemote {
 		t.Fatalf("after local stall activeSource = %d, want remote %d", got, HybridSourceRemote)
 	}
@@ -141,8 +143,8 @@ func TestHybridPoolActualContinuity(t *testing.T) {
 	_ = old.Stop()
 	pool.mu.Lock()
 	pool.remoteActive = false
-	pool.mu.Unlock()
 	pool.rtmpClient = newFakeRTMPClient()
+	pool.mu.Unlock()
 	pool.startRemoteRelay()
 	waitRemoteActive(t, pool, true)
 
@@ -152,7 +154,6 @@ func TestHybridPoolActualContinuity(t *testing.T) {
 	if !started {
 		t.Fatal("pool stopped unexpectedly")
 	}
-	_ = pool.StopLocalStream(context.Background())
 }
 
 // Remote observed media marks Alive; connect alone does not.
@@ -175,14 +176,11 @@ func TestHybridPoolRemotePacketMarksAlive(t *testing.T) {
 	})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	pool.mu.Lock()
-	pool.ctx, pool.cancel = context.WithCancel(ctx)
-	pool.started = true
-	pool.mu.Unlock()
-	srv.GetOrCreateBroadcaster("baby1")
-
-	pool.startRemoteRelay()
+	pool.preferRemote = true
+	if err := pool.RequestLocalStream(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer pool.StopLocalStream(context.Background())
 	waitRemoteActive(t, pool, true)
 	waitStreamAlive(t, sm, "baby1")
-	_ = pool.StopLocalStream(context.Background())
 }

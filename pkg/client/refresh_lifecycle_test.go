@@ -122,3 +122,53 @@ func TestRefreshLifecycle(t *testing.T) {
 		}
 	})
 }
+
+func TestPollersShareRefreshAfterSimultaneous401(t *testing.T) {
+	var rejected, refreshes atomic.Int32
+	both := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/tokens/refresh" {
+			refreshes.Add(1)
+			_ = json.NewEncoder(w).Encode(authResponsePayload{AccessToken: "new", RefreshToken: "rotated"})
+			return
+		}
+		if r.Header.Get("Authorization") == "old" {
+			if rejected.Add(1) == 2 {
+				close(both)
+			}
+			select {
+			case <-both:
+			case <-time.After(3 * time.Second):
+				t.Error("other camera did not poll")
+			}
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if r.Header.Get("Authorization") != "new" {
+			t.Error("retry did not use the refreshed session")
+		}
+		_, _ = io.WriteString(w, "{}")
+	}))
+	defer server.Close()
+	old := myClient
+	myClient = &http.Client{Transport: &redirectTransport{targetURL: server.URL}, Timeout: 5 * time.Second}
+	defer func() { myClient = old }()
+	store := session.NewSessionStore()
+	store.UpdateAuth("old", "refresh")
+	c := &NanitClient{SessionStore: store}
+	done := make(chan error, 2)
+	for _, fetch := range []func(*http.Request, interface{}) error{c.FetchAuthorized, c.TryFetchAuthorized} {
+		go func() {
+			req, _ := http.NewRequest("GET", "https://api.nanit.com/test", nil)
+			done <- fetch(req, &struct{}{})
+		}()
+	}
+	for range 2 {
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}
+	if got := refreshes.Load(); got != 1 {
+		t.Errorf("refreshed %d times instead of sharing the result", got)
+	}
+}

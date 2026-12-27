@@ -20,11 +20,12 @@ func TestHybridFailoverContinuity(t *testing.T) {
 	}
 	defer sub.Unsubscribe()
 
+	pb.SetActiveSource(SourceIDLocal)
 	localFn := pb.GetBroadcastFunc(SourceIDLocal)
 	remoteFn := pb.GetBroadcastFunc(SourceIDRemote)
 
 	mkPkt := func(ts time.Duration) av.Packet {
-		return av.Packet{Time: ts, Data: []byte{0x01}}
+		return av.Packet{Type: av.H264, IsKeyFrame: true, Time: ts, Data: []byte{0x01}}
 	}
 
 	// Local packets.
@@ -45,23 +46,13 @@ func TestHybridFailoverContinuity(t *testing.T) {
 	if n := pb.SubscriberCount(); n != 1 {
 		t.Errorf("SubscriberCount = %d, want 1 (viewer preserved)", n)
 	}
-	// Drain a few packets; timestamps must be monotonic non-decreasing.
+	// A short read must fail the test, including a lost handoff in either direction.
 	var last time.Duration
-	seen := 0
-	timeout := 0
-	for seen < 3 && timeout < 100 {
-		select {
-		case pkt, ok := <-sub.Packets():
-			if !ok {
-				t.Fatal("subscription closed early")
-			}
-			if seen > 0 && pkt.Time < last {
-				t.Errorf("timestamp went backward: %d -> %d", last, pkt.Time)
-			}
-			last = pkt.Time
-			seen++
-		default:
-			timeout++
+	for i := range 4 {
+		pkt := nextFrame(t, sub)
+		if i > 0 && pkt.Time <= last {
+			t.Fatalf("timestamp did not advance: %v -> %v", last, pkt.Time)
 		}
+		last = pkt.Time
 	}
 }

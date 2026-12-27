@@ -10,7 +10,6 @@ import (
 	"github.com/indiefan/home_assistant_nanit/pkg/client"
 	"github.com/indiefan/home_assistant_nanit/pkg/rtmpserver"
 	"github.com/indiefan/home_assistant_nanit/pkg/utils"
-	"github.com/notedit/rtmp/av"
 	"github.com/rs/zerolog/log"
 )
 
@@ -18,7 +17,7 @@ import (
 // Local uses rtmpserver.SourceIDLocal (1) to match what the RTMP handler uses
 // when the camera publishes directly to the server
 const (
-	HybridSourceLocal  = 1  // Must match rtmpserver.SourceIDLocal
+	HybridSourceLocal  = rtmpserver.SourceIDLocal
 	HybridSourceRemote = 21 // Remote cloud relay (unique ID for remote source)
 )
 
@@ -27,8 +26,7 @@ const (
 	minLocalRetryInterval = 30 * time.Second // Minimum time between local retry attempts
 	initialLocalBackoff   = 10 * time.Second // Initial backoff for failed local retries
 	maxLocalBackoff       = 5 * time.Minute  // Maximum backoff for failed local retries
-	healthCheckInterval   = 30 * time.Second // How often to check stream health
-	noStreamRecoveryDelay = 1 * time.Minute  // How long to wait before attempting recovery when no stream
+	healthCheckInterval   = 30 * time.Second
 )
 
 // HybridStreamPool manages a local stream as primary with remote relay as hot standby.
@@ -45,13 +43,15 @@ type HybridStreamPool struct {
 	authToken     string
 	tokenProvider TokenProvider   // Provides fresh tokens on reconnect
 	onAuthFailed  func(err error) // Called when auth fails completely
-	remoteRelay   RemoteRelay     // Interface, actual type is *RTMPRelay
-	rtmpClient    RTMPClient      // Optional synthetic transport; nil uses real dialer
+	remoteRelay   *RTMPRelay
+	relayStarting bool
+	preferRemote  bool
+	broadcaster   *rtmpserver.PersistentBroadcaster
+	rtmpClient    RTMPClient // Optional synthetic transport; nil uses real dialer
 
+	lifecycle    sync.Mutex
 	mu           sync.RWMutex
 	started      bool
-	activeSource int  // HybridSourceLocal or HybridSourceRemote
-	localActive  bool // Whether local publisher is connected
 	remoteActive bool // Whether remote relay is connected
 	ctx          context.Context
 	cancel       context.CancelFunc
@@ -63,8 +63,6 @@ type HybridStreamPool struct {
 	stallThreshold time.Duration
 
 	// Recovery tracking
-	lastLocalStall     time.Time
-	localStallCount    int
 	lastLocalRetry     time.Time     // Rate limiting for local retries
 	localRetryInFlight bool          // Prevents concurrent requestLocalStream calls
 	localRetryBackoff  time.Duration // Current backoff duration for local retries
@@ -81,6 +79,7 @@ type HybridStreamPoolConfig struct {
 	RTMPServer     *rtmpserver.RTMPServer
 	StallThreshold time.Duration
 	OnAuthFailed   func(err error) // Optional: called when auth fails completely
+	PreferRemote   bool            // Start with cloud until the first local keyframe.
 	RTMPClient     RTMPClient      // Optional: synthetic transport for tests; nil uses real dialer
 }
 
@@ -99,8 +98,9 @@ func NewHybridStreamPool(config HybridStreamPoolConfig) *HybridStreamPool {
 		conn:           config.Conn,
 		stateManager:   config.StateManager,
 		rtmpServer:     config.RTMPServer,
+		broadcaster:    config.RTMPServer.GetOrCreatePersistentBroadcaster(config.BabyUID),
 		stallThreshold: config.StallThreshold,
-		activeSource:   HybridSourceLocal, // Start with local as primary
+		preferRemote:   config.PreferRemote,
 		rtmpClient:     config.RTMPClient,
 	}
 }
@@ -119,8 +119,14 @@ func (p *HybridStreamPool) spawn(fn func()) {
 	}()
 }
 
-// RequestLocalStream starts both local and remote streams (local as active, remote as standby)
+// RequestLocalStream starts one recovery loop per camera. Both inputs can
+// reconnect independently without replacing the downstream subscription.
 func (p *HybridStreamPool) RequestLocalStream(ctx context.Context) error {
+	p.lifecycle.Lock()
+	defer p.lifecycle.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	p.workersMu.Lock()
 	p.stopping = false
 	p.workersMu.Unlock()
@@ -131,158 +137,49 @@ func (p *HybridStreamPool) RequestLocalStream(ctx context.Context) error {
 	}
 	p.ctx, p.cancel = context.WithCancel(ctx)
 	p.started = true
-	p.activeSource = HybridSourceLocal
+	p.lastLocalRetry = time.Time{}
+	p.localRetryBackoff = 0
+	p.relayStarting = false
 	p.mu.Unlock()
 
-	// Publish initial stream source state
-	p.stateManager.Update(p.babyUID, *baby.NewState().SetStreamType(baby.StreamType_Local))
-
-	// Configure stall detection on the broadcaster
 	p.configureStallDetection()
-
-	// Start remote relay as hot standby (relay.Start returns immediately)
 	p.startRemoteRelay()
-
-	// Request local stream (primary)
-	if err := p.requestLocalStream(); err != nil {
-		log.Warn().Err(err).Str("baby_uid", p.babyUID).Msg("Failed to start local stream, falling back to remote")
-
-		// Actually switch to remote since local failed
-		p.mu.Lock()
-		p.activeSource = HybridSourceRemote
-		p.mu.Unlock()
-
-		// Update broadcaster to accept remote packets
-		if broadcaster := p.rtmpServer.GetBroadcaster(p.babyUID); broadcaster != nil {
-			broadcaster.SetActiveSource(HybridSourceRemote)
-			log.Info().Str("baby_uid", p.babyUID).Msg("Switched active source to remote after local failure")
-		}
-
-		// Publish stream source change to remote
-		p.stateManager.Update(p.babyUID, *baby.NewState().SetStreamType(baby.StreamType_Remote))
-	}
-
-	// Start health watchdog to monitor and recover streams
 	p.spawn(func() { p.runHealthWatchdog(p.ctx) })
-
+	p.spawn(p.tryRequestLocalStream)
 	return nil
 }
 
-// configureStallDetection sets up the stall callback on the broadcaster
 func (p *HybridStreamPool) configureStallDetection() {
-	broadcaster := p.rtmpServer.GetBroadcaster(p.babyUID)
-	if broadcaster == nil {
-		// Create the broadcaster if it doesn't exist
-		p.rtmpServer.GetOrCreateBroadcaster(p.babyUID)
-		broadcaster = p.rtmpServer.GetBroadcaster(p.babyUID)
+	b := p.broadcaster
+	initial := HybridSourceLocal
+	if p.preferRemote {
+		initial = HybridSourceRemote
 	}
-
-	if broadcaster == nil {
-		log.Warn().Str("baby_uid", p.babyUID).Msg("No broadcaster found for stall detection")
-		return
-	}
-
-	broadcaster.SetStallConfig(&rtmpserver.StallConfig{
-		Threshold: p.stallThreshold,
-		Callback:  p.onStallDetected,
+	b.SetActiveSource(initial)
+	b.SetStallConfig(&rtmpserver.StallConfig{
+		Threshold:         p.stallThreshold,
+		PreferredSourceID: HybridSourceLocal,
+		FallbackSourceID:  HybridSourceRemote,
+		Callback:          p.onStallDetected,
+		OnHealth: func(id int, flowing bool) {
+			if !flowing {
+				p.stateManager.Update(p.babyUID, *baby.NewState().SetStreamState(baby.StreamState_Unhealthy))
+				return
+			}
+			kind := baby.StreamType_Local
+			if id == HybridSourceRemote {
+				kind = baby.StreamType_Remote
+			}
+			p.stateManager.Update(p.babyUID, *baby.NewState().SetStreamType(kind).SetStreamState(baby.StreamState_Alive))
+			log.Info().Str("baby_uid", p.babyUID).Int("source_id", id).Msg("Video flowing")
+		},
 	})
-
-	// Set initial active source to local
-	broadcaster.SetActiveSource(HybridSourceLocal)
-
-	log.Info().
-		Str("baby_uid", p.babyUID).
-		Dur("threshold", p.stallThreshold).
-		Msg("Configured stall detection for hybrid stream pool (local primary, remote standby)")
 }
 
-// onStallDetected is called when the broadcaster detects a stall on the active source
-func (p *HybridStreamPool) onStallDetected(sourceID int) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	if !p.started {
-		return
-	}
-
-	// Ignore stalls from non-active source
-	if sourceID != p.activeSource {
-		log.Debug().
-			Str("baby_uid", p.babyUID).
-			Int("stalled_source", sourceID).
-			Int("active_source", p.activeSource).
-			Msg("Stall detected on non-active source, ignoring")
-		return
-	}
-
-	now := time.Now()
-
-	if sourceID == HybridSourceLocal {
-		// Local stalled - switch to remote
-		p.lastLocalStall = now
-		p.localStallCount++
-
-		log.Warn().
-			Str("baby_uid", p.babyUID).
-			Int("stall_count", p.localStallCount).
-			Bool("remote_active", p.remoteActive).
-			Msg("Local stream stalled, attempting switch to remote")
-
-		if p.remoteActive {
-			p.activeSource = HybridSourceRemote
-
-			// Use keyframe-aligned switching for graceful transition
-			if broadcaster := p.rtmpServer.GetBroadcaster(p.babyUID); broadcaster != nil {
-				broadcaster.RequestSourceSwitch(HybridSourceRemote)
-			}
-
-			// Publish stream source change
-			p.stateManager.Update(p.babyUID, *baby.NewState().SetStreamType(baby.StreamType_Remote))
-
-			log.Info().
-				Str("baby_uid", p.babyUID).
-				Msg("Requested switch to remote stream (waiting for keyframe)")
-
-			// Try to restart local in background for later recovery (rate-limited)
-			p.spawn(func() { p.tryRequestLocalStream() })
-		} else {
-			log.Error().
-				Str("baby_uid", p.babyUID).
-				Msg("Local stalled but remote not available - stream may be interrupted")
-
-			// Try to start remote
-			p.spawn(p.startRemoteRelay)
-		}
-	} else if sourceID == HybridSourceRemote {
-		// Remote stalled - switch back to local
-		log.Warn().
-			Str("baby_uid", p.babyUID).
-			Bool("local_active", p.localActive).
-			Msg("Remote stream stalled, attempting switch to local")
-
-		if p.localActive {
-			p.activeSource = HybridSourceLocal
-
-			// Use keyframe-aligned switching
-			if broadcaster := p.rtmpServer.GetBroadcaster(p.babyUID); broadcaster != nil {
-				broadcaster.RequestSourceSwitch(HybridSourceLocal)
-			}
-
-			// Publish stream source change
-			p.stateManager.Update(p.babyUID, *baby.NewState().SetStreamType(baby.StreamType_Local))
-
-			log.Info().
-				Str("baby_uid", p.babyUID).
-				Msg("Requested switch to local stream (waiting for keyframe)")
-		} else {
-			log.Error().
-				Str("baby_uid", p.babyUID).
-				Msg("Remote stalled but local not available - stream may be interrupted")
-
-			// Try to restart local (rate-limited)
-			p.spawn(func() { p.tryRequestLocalStream() })
-		}
-	}
+func (p *HybridStreamPool) onStallDetected(_ int) {
+	// Source selection is armed by the broadcaster before this callback.
+	// Always retry local, even if the relay worker is alive but has no video.
+	p.spawn(p.tryRequestLocalStream)
 }
 
 // startRemoteRelay starts the remote relay as hot standby
@@ -296,55 +193,24 @@ func (p *HybridStreamPool) startRemoteRelay() {
 		return
 	}
 
-	if p.remoteRelay != nil {
-		if rr, ok := p.remoteRelay.(*RTMPRelay); ok && rr.IsRunning() {
-			p.mu.Unlock()
-			return // Already running
-		}
-		// Stale relay (worker exited): drop it so replacement can start.
-		if old := p.remoteRelay; old != nil {
-			p.remoteRelay = nil
-			p.mu.Unlock()
-			_ = old.Stop()
-			p.mu.Lock()
-			if !p.started {
-				p.mu.Unlock()
-				return
-			}
-		} else {
-			p.mu.Unlock()
-			return
-		}
-	}
-
-	// Get the broadcaster's broadcast function for remote source
-	broadcaster := p.rtmpServer.GetBroadcaster(p.babyUID)
-	if broadcaster == nil {
+	if p.relayStarting || (p.remoteRelay != nil && p.remoteRelay.IsRunning()) {
 		p.mu.Unlock()
-		log.Error().Str("baby_uid", p.babyUID).Msg("No broadcaster for remote relay")
 		return
 	}
-
-	broadcastFunc := broadcaster.GetBroadcastFunc(HybridSourceRemote)
-	// Measured health: remote Alive only on observed media, not on connect.
-	measuredBroadcast := func(pkt av.Packet) {
-		p.stateManager.Update(p.babyUID, *baby.NewState().SetStreamState(baby.StreamState_Alive))
-		broadcastFunc(pkt)
-	}
-	broadcasterAdapter := NewBroadcasterAdapter(measuredBroadcast)
+	p.relayStarting = true
+	broadcasterAdapter := NewBroadcasterAdapter(p.broadcaster.GetBroadcastFunc(HybridSourceRemote))
 
 	rtmpClient := p.rtmpClient
 	if rtmpClient == nil {
 		rtmpClient = NewRealRTMPClient()
 	}
 	relay := NewRemoteRelay(RemoteRelayConfig{
-		BabyUID:              p.babyUID,
-		AuthToken:            p.authToken,
-		TokenProvider:        p.tokenProvider,
-		PacketReceiver:       broadcasterAdapter,
-		RTMPClient:           rtmpClient,
-		ReconnectEnabled:     true,
-		MaxReconnectAttempts: 5, // After 5 consecutive failures, notify pool to try local
+		BabyUID:          p.babyUID,
+		AuthToken:        p.authToken,
+		TokenProvider:    p.tokenProvider,
+		PacketReceiver:   broadcasterAdapter,
+		RTMPClient:       rtmpClient,
+		ReconnectEnabled: true,
 		OnConnected: func() {
 			p.mu.Lock()
 			p.remoteActive = true
@@ -355,10 +221,6 @@ func (p *HybridStreamPool) startRemoteRelay() {
 			p.mu.Lock()
 			p.remoteActive = false
 			p.mu.Unlock()
-			p.stateManager.Update(p.babyUID, *baby.NewState().SetStreamState(baby.StreamState_Unhealthy))
-		},
-		OnMaxRetriesExceeded: func(lastErr error) {
-			p.onRemoteMaxRetriesExceeded(lastErr)
 		},
 		OnAuthFailed: func(err error) {
 			log.Error().
@@ -377,85 +239,28 @@ func (p *HybridStreamPool) startRemoteRelay() {
 
 	log.Info().Str("baby_uid", p.babyUID).Msg("Starting remote relay as hot standby")
 
-	// Start the relay in background - it handles its own reconnection internally.
-	// Note: remoteActive is set via OnConnected callback when actually connected
-	// and cleared on Stop/max-retries; a successful Start return means the
-	// worker is running, not stopped.
 	p.spawn(func() {
 		err := relay.Start(ctx)
-
-		if err != nil {
-			if ctx.Err() == nil {
-				log.Warn().Err(err).Str("baby_uid", p.babyUID).Msg("Remote relay stopped unexpectedly")
-			}
-			p.mu.Lock()
-			p.remoteActive = false
-			p.mu.Unlock()
+		p.mu.Lock()
+		p.relayStarting = false
+		p.mu.Unlock()
+		if err != nil && ctx.Err() == nil {
+			log.Warn().Err(err).Str("baby_uid", p.babyUID).Msg("Remote relay stopped unexpectedly")
 		}
 	})
 }
 
-// onRemoteMaxRetriesExceeded is called when remote relay has failed too many times
-func (p *HybridStreamPool) onRemoteMaxRetriesExceeded(lastErr error) {
-	p.mu.Lock()
-	activeSource := p.activeSource
-	localActive := p.localActive
-	started := p.started
-	p.remoteActive = false // Mark remote as unavailable
-	p.mu.Unlock()
-
-	if !started {
-		return
-	}
-
-	log.Warn().
-		Err(lastErr).
-		Str("baby_uid", p.babyUID).
-		Int("active_source", activeSource).
-		Bool("local_active", localActive).
-		Msg("Remote relay max retries exceeded, attempting fallback to local")
-
-	// If we were using remote as active source, try to switch to local
-	if activeSource == HybridSourceRemote {
-		if localActive {
-			// Local is available, switch to it
-			p.mu.Lock()
-			p.activeSource = HybridSourceLocal
-			p.mu.Unlock()
-
-			if broadcaster := p.rtmpServer.GetBroadcaster(p.babyUID); broadcaster != nil {
-				broadcaster.RequestSourceSwitch(HybridSourceLocal)
-			}
-
-			p.stateManager.Update(p.babyUID, *baby.NewState().SetStreamType(baby.StreamType_Local))
-			log.Info().Str("baby_uid", p.babyUID).Msg("Switched to local after remote max retries")
-		} else {
-			// Local not active, try to start it (rate-limited)
-			log.Info().Str("baby_uid", p.babyUID).Msg("Local not active, requesting local stream")
-			p.spawn(func() { p.tryRequestLocalStream() })
-		}
-	}
-}
-
 // requestLocalStream requests the local stream from the camera
 func (p *HybridStreamPool) requestLocalStream() error {
-	p.mu.RLock()
-	if !p.started {
-		p.mu.RUnlock()
-		return nil
-	}
-	p.mu.RUnlock()
-
 	if p.conn == nil {
 		return errors.New("no websocket connection for local stream")
 	}
 
 	log.Info().
 		Str("baby_uid", p.babyUID).
-		Str("url", p.localURL).
 		Msg("Requesting local stream")
 
-	awaitResponse := p.conn.SendRequest(client.RequestType_PUT_STREAMING, &client.Request{
+	awaitResponse := p.conn.SendRequestContext(p.ctx, client.RequestType_PUT_STREAMING, &client.Request{
 		Streaming: &client.Streaming{
 			Id:       client.StreamIdentifier(client.StreamIdentifier_MOBILE).Enum(),
 			RtmpUrl:  utils.ConstRefStr(p.localURL),
@@ -465,189 +270,67 @@ func (p *HybridStreamPool) requestLocalStream() error {
 	})
 
 	_, err := awaitResponse(30 * time.Second)
-	if err != nil {
-		log.Error().
-			Err(err).
-			Str("baby_uid", p.babyUID).
-			Msg("Failed to request local stream")
-		return err
-	}
+	// Acknowledgement only means the camera accepted the command. The
+	// broadcaster alone can report recovery once the video actually arrives.
+	return err
+}
 
-	log.Info().Str("baby_uid", p.babyUID).Msg("Local stream requested successfully")
-
-	// Wait for publisher to connect
-	timeout := 15 * time.Second
-	err = p.rtmpServer.WaitForPublisher(p.babyUID, timeout)
-	if err != nil {
-		log.Warn().
-			Err(err).
-			Str("baby_uid", p.babyUID).
-			Msg("Local publisher didn't connect")
-		return err
-	}
-
-	p.mu.Lock()
-	p.localActive = true
-	wasOnRemote := p.activeSource == HybridSourceRemote
-	p.mu.Unlock()
-
-	log.Info().Str("baby_uid", p.babyUID).Msg("Local stream active")
-
-	// If we were on remote, request switch back to local
-	if wasOnRemote {
-		if broadcaster := p.rtmpServer.GetBroadcaster(p.babyUID); broadcaster != nil {
-			broadcaster.RequestSourceSwitch(HybridSourceLocal)
-			log.Info().
-				Str("baby_uid", p.babyUID).
-				Msg("Local recovered, requested switch back from remote (waiting for keyframe)")
-		}
-
-		p.mu.Lock()
-		p.activeSource = HybridSourceLocal
-		p.mu.Unlock()
-
-		// Publish stream source change back to local
-		p.stateManager.Update(p.babyUID, *baby.NewState().SetStreamType(baby.StreamType_Local))
-	}
-
-	// Measured health is set on observed media via the RTMP publisher path,
-	// not on publisher connection alone.
-
-	return nil
+// IsLocalActive requires recent local video, not a connection or a request ACK.
+func (p *HybridStreamPool) IsLocalActive() bool {
+	return p.broadcaster != nil && p.broadcaster.HasRecentVideo(HybridSourceLocal, p.stallThreshold)
 }
 
 // tryRequestLocalStream attempts to request a local stream with rate limiting and backoff
 // This prevents spamming the camera/API when local stream is unavailable
 func (p *HybridStreamPool) tryRequestLocalStream() {
+	if p.IsLocalActive() {
+		p.mu.Lock()
+		p.localRetryBackoff = 0
+		p.mu.Unlock()
+		return
+	}
 	p.mu.Lock()
-
-	// Check if pool has been stopped
-	if !p.started {
+	if !p.started || p.ctx.Err() != nil || p.localRetryInFlight ||
+		time.Since(p.lastLocalRetry) < max(minLocalRetryInterval, p.localRetryBackoff) {
 		p.mu.Unlock()
-		log.Debug().Str("baby_uid", p.babyUID).Msg("Pool stopped, skipping local retry")
 		return
 	}
-
-	// Check if another request is already in flight
-	if p.localRetryInFlight {
-		p.mu.Unlock()
-		log.Debug().Str("baby_uid", p.babyUID).Msg("Local retry already in flight, skipping")
-		return
-	}
-
-	// Check rate limiting
-	if time.Since(p.lastLocalRetry) < minLocalRetryInterval {
-		p.mu.Unlock()
-		log.Debug().
-			Str("baby_uid", p.babyUID).
-			Dur("time_since_last", time.Since(p.lastLocalRetry)).
-			Dur("min_interval", minLocalRetryInterval).
-			Msg("Local retry rate limited, skipping")
-		return
-	}
-
-	// Check backoff
-	if p.localRetryBackoff > 0 && time.Since(p.lastLocalRetry) < p.localRetryBackoff {
-		p.mu.Unlock()
-		log.Debug().
-			Str("baby_uid", p.babyUID).
-			Dur("backoff", p.localRetryBackoff).
-			Msg("Local retry in backoff, skipping")
-		return
-	}
-
 	p.localRetryInFlight = true
 	p.lastLocalRetry = time.Now()
 	p.mu.Unlock()
 
-	log.Info().
-		Str("baby_uid", p.babyUID).
-		Dur("backoff", p.localRetryBackoff).
-		Msg("Attempting local stream request")
-
 	err := p.requestLocalStream()
 
 	p.mu.Lock()
+	defer p.mu.Unlock()
 	p.localRetryInFlight = false
-
-	if err != nil {
-		// Increase backoff on failure
-		if p.localRetryBackoff == 0 {
-			p.localRetryBackoff = initialLocalBackoff
-		} else {
-			p.localRetryBackoff = time.Duration(float64(p.localRetryBackoff) * 1.5)
-			if p.localRetryBackoff > maxLocalBackoff {
-				p.localRetryBackoff = maxLocalBackoff
-			}
-		}
-		log.Warn().
-			Err(err).
-			Str("baby_uid", p.babyUID).
-			Dur("next_backoff", p.localRetryBackoff).
-			Msg("Local stream request failed, increased backoff")
-	} else {
-		// Reset backoff on success
+	if err == nil {
 		p.localRetryBackoff = 0
-		log.Info().Str("baby_uid", p.babyUID).Msg("Local stream request succeeded, reset backoff")
+		return
 	}
-	p.mu.Unlock()
+	if p.ctx.Err() != nil {
+		return
+	}
+	if p.localRetryBackoff == 0 {
+		p.localRetryBackoff = initialLocalBackoff
+	} else {
+		p.localRetryBackoff = min(maxLocalBackoff, p.localRetryBackoff+p.localRetryBackoff/2)
+	}
+	log.Warn().Err(err).Str("baby_uid", p.babyUID).Dur("backoff", max(minLocalRetryInterval, p.localRetryBackoff)).Msg("Local stream request failed, will retry")
 }
 
-// runHealthWatchdog periodically checks stream health and attempts recovery if needed
+// A stall fires only once. Keep retrying while local video is missing, even
+// when the cloud stream is working or both sockets appear connected.
 func (p *HybridStreamPool) runHealthWatchdog(ctx context.Context) {
 	ticker := time.NewTicker(healthCheckInterval)
 	defer ticker.Stop()
-
-	var noStreamSince time.Time
-
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			p.mu.RLock()
-			localActive := p.localActive
-			remoteActive := p.remoteActive
-			started := p.started
-			p.mu.RUnlock()
-
-			if !started {
-				return
-			}
-
-			hasActiveStream := localActive || remoteActive
-
-			if hasActiveStream {
-				// Reset the "no stream" timer
-				noStreamSince = time.Time{}
-			} else {
-				// No active stream
-				if noStreamSince.IsZero() {
-					noStreamSince = time.Now()
-					log.Warn().
-						Str("baby_uid", p.babyUID).
-						Msg("Health watchdog: No active stream detected")
-				} else if time.Since(noStreamSince) >= noStreamRecoveryDelay {
-					// No stream for too long, attempt recovery
-					log.Warn().
-						Str("baby_uid", p.babyUID).
-						Dur("no_stream_duration", time.Since(noStreamSince)).
-						Msg("Health watchdog: Attempting stream recovery")
-
-					// Try to request local stream (rate-limited)
-					p.spawn(func() { p.tryRequestLocalStream() })
-
-					// Reset timer so we don't spam recovery attempts
-					noStreamSince = time.Now()
-				}
-			}
-
-			// Log health status periodically at debug level
-			log.Debug().
-				Str("baby_uid", p.babyUID).
-				Bool("local_active", localActive).
-				Bool("remote_active", remoteActive).
-				Msg("Health watchdog status")
+			p.startRemoteRelay()
+			p.tryRequestLocalStream()
 		}
 	}
 }
@@ -659,6 +342,8 @@ func (p *HybridStreamPool) WaitForPublisher(ctx context.Context, timeout time.Du
 
 // StopLocalStream stops both local and remote streams
 func (p *HybridStreamPool) StopLocalStream(ctx context.Context) error {
+	p.lifecycle.Lock()
+	defer p.lifecycle.Unlock()
 	p.workersMu.Lock()
 	p.stopping = true
 	p.workersMu.Unlock()
@@ -675,17 +360,17 @@ func (p *HybridStreamPool) StopLocalStream(ctx context.Context) error {
 	p.remoteRelay = nil
 	p.mu.Unlock()
 
-	// Stop stall detection
-	broadcaster := p.rtmpServer.GetBroadcaster(p.babyUID)
-	if broadcaster != nil {
-		broadcaster.SetStallConfig(nil)
+	if p.broadcaster != nil {
+		p.broadcaster.SetStallConfig(nil)
 	}
-
-	// Stop remote relay
 	if remoteRelay != nil {
-		remoteRelay.Stop()
+		_ = remoteRelay.Stop()
 	}
 	p.workers.Wait()
+	p.mu.Lock()
+	p.remoteActive = false
+	p.mu.Unlock()
+	p.stateManager.Update(p.babyUID, *baby.NewState().SetStreamType(baby.StreamType_None).SetStreamState(baby.StreamState_Unhealthy))
 
 	// Stop local stream
 	if p.conn != nil {
@@ -703,84 +388,12 @@ func (p *HybridStreamPool) StopLocalStream(ctx context.Context) error {
 	return nil
 }
 
-// OnPublisherConnected is called when a local publisher connects
-func (p *HybridStreamPool) OnPublisherConnected(url string) {
-	if url != p.localURL {
-		return
-	}
-
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	p.localActive = true
-	log.Debug().
-		Str("baby_uid", p.babyUID).
-		Msg("Local publisher connected")
-}
-
-// OnPublisherDisconnected is called when a local publisher disconnects
-func (p *HybridStreamPool) OnPublisherDisconnected(url string) {
-	if url != p.localURL {
-		return
-	}
-
-	p.mu.Lock()
-	wasActive := p.localActive
-	p.localActive = false
-	activeSource := p.activeSource
-	started := p.started
-	p.mu.Unlock()
-
-	log.Info().
-		Str("baby_uid", p.babyUID).
-		Bool("was_active", wasActive).
-		Msg("Local publisher disconnected")
-
-	if !started {
-		return
-	}
-
-	// If we were using local, switch to remote
-	if activeSource == HybridSourceLocal {
-		p.mu.Lock()
-		if p.remoteActive {
-			p.activeSource = HybridSourceRemote
-			p.mu.Unlock()
-
-			if broadcaster := p.rtmpServer.GetBroadcaster(p.babyUID); broadcaster != nil {
-				broadcaster.RequestSourceSwitch(HybridSourceRemote)
-			}
-
-			// Publish stream source change to remote
-			p.stateManager.Update(p.babyUID, *baby.NewState().SetStreamType(baby.StreamType_Remote))
-
-			log.Info().
-				Str("baby_uid", p.babyUID).
-				Msg("Switched to remote after local disconnect")
-		} else {
-			p.mu.Unlock()
-			log.Warn().
-				Str("baby_uid", p.babyUID).
-				Msg("Local disconnected but remote not available")
-		}
-
-		// Try to restart local (rate-limited)
-		p.spawn(func() { p.tryRequestLocalStream() })
-	}
-}
-
-// GetActiveSource returns the currently active source
+// GetActiveSource returns the source actually selected by the broadcaster.
 func (p *HybridStreamPool) GetActiveSource() int {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	return p.activeSource
-}
-
-// IsLocalActive returns whether local stream is connected
-func (p *HybridStreamPool) IsLocalActive() bool {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	return p.localActive
+	if p.broadcaster == nil {
+		return 0
+	}
+	return p.broadcaster.ActiveSourceID()
 }
 
 // IsRemoteActive returns whether remote relay is connected

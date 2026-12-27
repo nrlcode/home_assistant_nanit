@@ -1,6 +1,7 @@
 package client
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sync"
@@ -79,6 +80,11 @@ func (conn *WebsocketConnection) SendMessage(m *Message) error {
 
 // SendRequest - sends request to the cam and returns await function. Await function waits for the response and returns it
 func (conn *WebsocketConnection) SendRequest(reqType RequestType, requestData *Request) func(time.Duration) (*Response, error) {
+	return conn.SendRequestContext(context.Background(), reqType, requestData)
+}
+
+// SendRequestContext lets a camera worker abandon its pending response on shutdown.
+func (conn *WebsocketConnection) SendRequestContext(ctx context.Context, reqType RequestType, requestData *Request) func(time.Duration) (*Response, error) {
 	// Build request
 	id := atomic.AddInt32(&conn.lastRequestID, 1)
 
@@ -98,10 +104,8 @@ func (conn *WebsocketConnection) SendRequest(reqType RequestType, requestData *R
 		Request: m.Request,
 		HandleResponse: func(res *Response) {
 			select {
-			case <-resC:
-				return // Channel already closed (ie. timeout)
-			default:
-				resC <- res
+			case resC <- res:
+			default: // Late or duplicate response. Never close a channel still reachable by a sender.
 			}
 		},
 	}
@@ -123,15 +127,18 @@ func (conn *WebsocketConnection) SendRequest(reqType RequestType, requestData *R
 	// Return awaiter
 	return func(timeout time.Duration) (*Response, error) {
 		timer := time.NewTimer(timeout)
-
+		defer timer.Stop()
+		defer func() {
+			conn.resHandlersMu.Lock()
+			delete(conn.resHandlers, id)
+			conn.resHandlersMu.Unlock()
+		}()
 		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
 		case <-timer.C:
-			close(resC)
 			return nil, errors.New("Request timeout")
 		case res := <-resC:
-			close(resC)
-			timer.Stop()
-
 			if res.StatusCode == nil {
 				return res, errors.New("No status code received")
 			} else if *res.StatusCode != 200 {

@@ -146,7 +146,7 @@ func (c *RealRTMPClient) Connect(url string) error {
 	client := rtmp.NewClient()
 	client.NewDialFunc = func() func(context.Context, string, string) (net.Conn, error) {
 		return func(_ context.Context, network, address string) (net.Conn, error) {
-			return (&net.Dialer{}).DialContext(ctx, network, address)
+			return (&net.Dialer{Timeout: 15 * time.Second}).DialContext(ctx, network, address)
 		}
 	}
 	client.ReplaceRawConn = func(conn net.Conn) net.Conn {
@@ -177,6 +177,7 @@ func (c *RealRTMPClient) Connect(url string) error {
 	}
 	c.conn = conn
 	c.netConn = netConn
+	_ = netConn.SetReadDeadline(time.Now().Add(15 * time.Second))
 	c.mu.Unlock()
 	log.Debug().Msg("Connected to remote RTMP stream")
 	return nil
@@ -185,14 +186,18 @@ func (c *RealRTMPClient) Connect(url string) error {
 // ReadPacket reads a packet from the RTMP stream
 func (c *RealRTMPClient) ReadPacket() (av.Packet, error) {
 	c.mu.Lock()
-	conn := c.conn
+	conn, nc := c.conn, c.netConn
 	c.mu.Unlock()
 
 	if conn == nil {
 		return av.Packet{}, fmt.Errorf("not connected")
 	}
 
-	return conn.ReadPacket()
+	pkt, err := conn.ReadPacket()
+	if err == nil && pkt.Type == av.H264 {
+		_ = nc.SetReadDeadline(time.Now().Add(15 * time.Second))
+	}
+	return pkt, err
 }
 
 // Close closes the RTMP connection

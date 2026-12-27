@@ -15,7 +15,6 @@ import (
 	"github.com/indiefan/home_assistant_nanit/pkg/baby"
 	"github.com/indiefan/home_assistant_nanit/pkg/message"
 	"github.com/indiefan/home_assistant_nanit/pkg/session"
-	"github.com/indiefan/home_assistant_nanit/pkg/utils"
 	"github.com/rs/zerolog/log"
 )
 
@@ -213,6 +212,19 @@ func (c *NanitClient) AuthorizeCtx(ctx context.Context) error {
 	return c.authorizeInternalCtx(ctx)
 }
 
+// Several pollers share one session. A 401 may refer to a token that
+// another poller has already replaced while this request was in flight.
+func (c *NanitClient) refreshRejectedToken(ctx context.Context, rejected string) error {
+	if err := c.lockAuthMu(ctx); err != nil {
+		return err
+	}
+	defer c.authMu.Unlock()
+	if current := c.SessionStore.GetAuthToken(); current != "" && current != rejected {
+		return nil
+	}
+	return c.authorizeInternalCtx(ctx)
+}
+
 // authorizeInternal - performs authorization (must be called with authMu held)
 func (c *NanitClient) authorizeInternal() error {
 	return c.authorizeInternalCtx(context.Background())
@@ -294,7 +306,7 @@ func (c *NanitClient) renewSessionInternalCtx(ctx context.Context) error {
 		return fmt.Errorf("unable to decode response: %w", err)
 	}
 
-	log.Info().Str("token", utils.AnonymizeToken(authResponse.AccessToken, 4)).Msg("Authorized")
+	log.Info().Msg("Authorized")
 	c.SessionStore.UpdateAuth(authResponse.AccessToken, authResponse.RefreshToken)
 
 	if err := c.SessionStore.Save(); err != nil {
@@ -361,7 +373,7 @@ func (c *NanitClient) loginInternalCtx(ctx context.Context) error {
 		return fmt.Errorf("unable to decode response: %w", err)
 	}
 
-	log.Info().Str("token", utils.AnonymizeToken(authResponse.AccessToken, 4)).Msg("Authorized")
+	log.Info().Msg("Authorized")
 	c.SessionStore.UpdateAuth(authResponse.AccessToken, authResponse.RefreshToken)
 
 	if err := c.SessionStore.Save(); err != nil {
@@ -428,10 +440,12 @@ func (c *NanitClient) FetchAuthorizedCtx(ctx context.Context, req *http.Request,
 			}
 
 			res.Body.Close()
-			log.Info().Msg("Token might be expired. Will try to re-authenticate.")
 		}
 
-		if err := c.AuthorizeCtx(ctx); err != nil {
+		if i == 1 {
+			break
+		}
+		if err := c.refreshRejectedToken(ctx, token); err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
@@ -505,10 +519,12 @@ func (c *NanitClient) TryFetchAuthorizedCtx(ctx context.Context, req *http.Reque
 			}
 
 			res.Body.Close()
-			log.Info().Msg("Token might be expired. Will try to re-authenticate.")
 		}
 
-		if err := c.AuthorizeCtx(ctx); err != nil {
+		if i == 1 {
+			break
+		}
+		if err := c.refreshRejectedToken(ctx, token); err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
